@@ -17,7 +17,7 @@ function visionOnce(url,model,key,dataUrl,timeout,src){
  var ctl=('AbortController' in window)?new AbortController():null;
  var timer=ctl?setTimeout(function(){ctl.abort()},timeout):null;
  return fetch(url,{method:'POST',headers:Object.assign({'Content-Type':'application/json'},key?{'Authorization':'Bearer '+key}:{}),body:JSON.stringify(body),signal:ctl?ctl.signal:undefined})
-  .then(function(r){if(timer)clearTimeout(timer);if(!r.ok)throw new Error('HTTP '+r.status);return r.json()})
+  .then(function(r){if(timer)clearTimeout(timer);if(!r.ok){var he=new Error('HTTP '+r.status);he.status=r.status;throw he}return r.json()})
   .then(function(d){var mc=((d.choices||[])[0]||{}).message&&d.choices[0].message.content;var txt=Array.isArray(mc)?mc.map(function(x){return x&&x.text||''}).join(''):(mc||'');
    var m=txt.match(/\{[\s\S]*\}/);if(!m)throw new Error('未返回结果');
    var j=JSON.parse(m[0]);if(!j.zh||j.zh==='无法确定')throw new Error('无法确定物体');
@@ -60,8 +60,8 @@ function s02AskConsent(ctx,reason){if(ctx&&reason)ctx.ownError=reason;
    +'<p style="margin:0 0 8px;line-height:1.6">你的自带 Key 视觉通道调用失败'+(ctx.ownError?'（'+esc(ctx.ownError)+'）':'')+'。是否改用免费第三方视觉通道（OVH / Pollinations）继续识别？<b>这会把本次照片发送给这些第三方服务。</b></p>'
    +'<p style="margin:0 0 16px;color:#555;line-height:1.6">「仅本次」只对当前这张照片有效；「本会话内允许」将覆盖本会话后续识图（关浏览器失效），生效后页面左下角有撤销按钮。不授权则立即停止。</p>'
    +'<div style="display:flex;flex-direction:column;gap:10px">'
-   +'<button id="s02once" style="padding:12px;border:0;border-radius:999px;background:var(--ui-accent);color:#fff;font-weight:700">仅本次允许发送（只限当前照片）</button>'
-   +'<button id="s02session" style="padding:12px;border:1px solid var(--ui-accent);border-radius:999px;background:#fff;color:var(--ui-accent);font-weight:700">本会话内允许后续识图（关浏览器失效，可撤销）</button>'
+   +'<button id="s02once" style="padding:12px;border:0;border-radius:999px;background:var(--ui-accent,#0a7cff);color:#fff;font-weight:700">仅本次允许发送（只限当前照片）</button>'
+   +'<button id="s02session" style="padding:12px;border:1px solid var(--ui-accent,#0a7cff);border-radius:999px;background:#fff;color:var(--ui-accent,#0a7cff);font-weight:700">本会话内允许后续识图（关浏览器失效，可撤销）</button>'
    +'<button id="s02no" style="padding:12px;border:1px solid #ccc;border-radius:999px;background:#fff;color:#111">不允许，停止识别</button>'
    +'</div></div>';
   document.body.appendChild(box);
@@ -76,11 +76,11 @@ function s02AskConsent(ctx,reason){if(ctx&&reason)ctx.ownError=reason;
 }
 function visionLLMRaw(dataUrl,limit,ctx){
  var s=settings(),own=!!(s.apiKey&&s.baseURL&&s.model);
- if(!own)return freeChain(dataUrl,limit);
+ if(!own)return freeChain(dataUrl,limit,ctx);
  if(ctx&&ctx.ownFailed){ // 本任务自带Key已失败过:重试轮次不再重复调用(假Key单次约13秒,重复调用是弹窗迟到/总耗时过长主因)
   return s02AskConsent(ctx,ctx.ownError).then(function(granted){
    if(!granted){var e2=new Error('自带Key通道失败。未发送给免费第三方，识别已停止。');e2.s02Stop=true;throw e2}
-   return freeChain(dataUrl,limit);
+   return freeChain(dataUrl,limit,ctx);
   });
  }
  return visionOnce(s.baseURL.replace(/\/$/,'')+'/chat/completions',s.model,s.apiKey,dataUrl,12000,'视觉AI(自带Key)')
@@ -88,24 +88,27 @@ function visionLLMRaw(dataUrl,limit,ctx){
    if(ctx){ctx.ownFailed=true;ctx.ownError=String(err&&err.message||err)}
    return s02AskConsent(ctx,ctx&&ctx.ownError).then(function(granted){
     if(!granted){var e2=new Error('自带Key通道失败。未发送给免费第三方，识别已停止。');e2.s02Stop=true;throw e2}
-    return freeChain(dataUrl,limit);
+    return freeChain(dataUrl,limit,ctx);
    });
   });
 }
 var OVH='https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/chat/completions';
-function freeChain(dataUrl,limit){
- // 免费多通道(免Key,OVH匿名每模型独立限流):强模型优先,依次降级
- var chain=[ // 实测排序:qwen3-vl/Qwen2.5-VL匿名可用率最高;Qwen3.5/3.8/3.6常429靠后;Pollinations免费档请求总长上限16000字符,照片必须缩到256px否则必413
-  [OVH,'qwen3-vl-30b-a3b',15000,'视觉AI·Qwen3-VL'],
-  [OVH,'Qwen2.5-VL-72B-Instruct',15000,'视觉AI·Qwen2.5-VL-72B'],
-  [OVH,'Qwen3.8-27B',12000,'视觉AI·Qwen3.8'],
-  [OVH,'Qwen3.5-397B-A17B',12000,'视觉AI·Qwen3.5-397B'],
-  [OVH,'Qwen3.6-27B',12000,'视觉AI·Qwen3.6'],
-  ['https://text.pollinations.ai/openai','openai',15000,'视觉AI·Pollinations',256]];
+function freeChain(dataUrl,limit,ctx){
+ // 免费通道(OVH匿名免Key):匿名额度按IP限流且很紧,每张照片最多试4个模型,绝不三轮重复轰炸烧额度。
+ // Pollinations文本模型已标注vision:false(2026-12-13实测),不再用作识物通道。
+ var chain=[
+  [OVH,'qwen3-vl-30b-a3b',20000,'视觉AI·Qwen3-VL'],
+  [OVH,'Qwen2.5-VL-72B-Instruct',20000,'视觉AI·Qwen2.5-VL-72B'],
+  [OVH,'gemma-4-26b-a4b',20000,'视觉AI·Gemma4'],
+  [OVH,'nemotron3-omni-30b',20000,'视觉AI·Nemotron-Omni']];
  if(limit)chain=chain.slice(0,limit);
  var i=0;
- function next(){if(i>=chain.length)return Promise.reject(new Error('视觉通道忙'));
-  var c=chain[i++];var send=c[4]?downscale(dataUrl,c[4]):Promise.resolve(dataUrl);return send.then(function(d){return visionOnce(c[0],c[1],null,d,c[2],c[3])}).catch(next)}
+ function next(lastErr){if(i>=chain.length){var e=lastErr||new Error('视觉通道忙');e.freeErrors=ctx?ctx.freeErrors:[];return Promise.reject(e)}
+  var c=chain[i++];
+  return visionOnce(c[0],c[1],null,dataUrl,c[2],c[3]).catch(function(err){
+   if(ctx){ctx.freeErrors=ctx.freeErrors||[];ctx.freeErrors.push(c[1]+':'+(err.status?'HTTP '+err.status:String(err&&err.message||err)))}
+   return next(err)});
+ }
  return next();
 }
 var BG_RE=/地板|地面|墙面|墙壁|天花板|桌面|背景|木纹|瓷砖|地毯|窗帘|窗户|房顶|路面|草地/;
@@ -123,11 +126,26 @@ function visionLLMChecked(dataUrl,retried,limit,ctx){
 }
 function downscale(dataUrl,max){return new Promise(function(res){var img=new Image();img.onload=function(){var sc=Math.min(1,(max||512)/Math.max(img.width,img.height));var c=document.createElement('canvas');c.width=Math.round(img.width*sc);c.height=Math.round(img.height*sc);c.getContext('2d').drawImage(img,0,0,c.width,c.height);res(c.toDataURL('image/jpeg',0.82))};img.onerror=function(){res(dataUrl)};img.src=dataUrl})}
 function visionRetryInner(dataUrl,ctx){
- // 多通道重试:原图全通道 -> 裁中央80%全通道 -> 缩到640全通道;全失败如实报错,绝不本地乱猜
- return visionLLMChecked(dataUrl,false,null,ctx)
- .catch(function(e){if(e&&e.s02Stop)throw e;return centerCrop(dataUrl,0.8).then(function(c){return visionLLMChecked(c,false,3,ctx)})})
- .catch(function(e){if(e&&e.s02Stop)throw e;return downscale(dataUrl,640).then(function(s){return visionLLMChecked(s,false,3,ctx)})})
- .catch(function(e){if(e&&e.s02Stop)throw e;throw new Error('视觉AI没认出来,请让物体占满画面中央、光线充足再拍,或稍后再试')});
+ // 单轮识别:原图试免费链(最多4请求);答背景才裁中央重认一次。
+ // 全部HTTP 429=匿名额度限流:等25秒只重试最强模型一次,不再三轮12请求烧额度(真机仅本次失败根因)。
+ function attempt(d){return visionLLMChecked(d,false,null,ctx)}
+ function diag(e){
+  var errs=(ctx&&ctx.freeErrors)||[];
+  var rl=errs.filter(function(x){return x.indexOf('HTTP 429')>=0}).length;
+  if(rl&&rl>=errs.length&&errs.length)return new Error('免费视觉通道限流(HTTP 429,匿名额度用完)。请等1分钟再拍,或在AI助手设置里换免费通道/填自己的Key。通道记录:'+errs.join('; '));
+  return new Error('视觉AI没认出来,请让物体占满画面中央、光线充足再拍,或稍后再试。通道记录:'+(errs.join('; ')||String(e&&e.message||e)));
+ }
+ return attempt(dataUrl).catch(function(e){
+  if(e&&e.s02Stop)throw e;
+  var errs=(ctx&&ctx.freeErrors)||[];
+  var all429=errs.length&&errs.every(function(x){return x.indexOf('HTTP 429')>=0});
+  if(!all429)throw diag(e);
+  s02Notice('免费视觉通道限流(HTTP 429)，等待25秒后自动重试一次，请不要关闭页面…');
+  return new Promise(function(res){setTimeout(res,(typeof window!=='undefined'&&window.__s02WaitMs)||25000)}).then(function(){
+   if(ctx)ctx.freeErrors=[];
+   return visionLLMChecked(dataUrl,false,1,ctx);
+  }).catch(function(e2){if(e2&&e2.s02Stop)throw e2;throw diag(e2)});
+ });
 }
 function visionRetry(dataUrl){
  // 串行队列:并发识图逐个执行,一次授权绝不放行另一张照片;排队时明确提示,避免误以为拒绝状态残留/无响应
@@ -149,13 +167,13 @@ var btn=document.createElement('button');btn.textContent='📸 拍照识物翻�
 var panel=null,lastResult=null;
 function speak(text,lang){if(window.TTSManager){window.TTSManager.initFromGesture&&window.TTSManager.initFromGesture();window.TTSManager.speak(text,lang)}else if(window.speechSynthesis){var u=new SpeechSynthesisUtterance(text);u.lang=lang;speechSynthesis.speak(u)}}
 function open(){if(panel){panel.style.display='block';return}
- panel=document.createElement('div');panel.style.cssText='position:fixed;inset:0;z-index:10002;background:var(--ui-bg);color:var(--ui-text);overflow-y:auto;padding:20px 16px 90px';
- panel.innerHTML='<div style="display:flex;justify-content:space-between"><h2 style="margin:0">📸 拍照识物翻译</h2><button id="b5close" style="background:var(--ui-surface-2);color:#fff;border:0;border-radius:999px;padding:8px 16px">关闭</button></div>'
- +'<p style="color:var(--ui-muted)">拍柜子、耳机、椅子等物体,识别出中文名并翻译。给外国人看就把目标语言切成中文。</p>'
- +'<label style="display:block;background:var(--ui-accent);color:#fff;text-align:center;border-radius:999px;padding:14px;font-weight:700">📷 拍照 / 选图片<input id="b5file" type="file" accept="image/*" capture="environment" style="display:none"></label>'
- +'<div style="margin:12px 0">翻译成:<select id="b5to" style="padding:10px;border-radius:10px;background:var(--ui-surface);color:#fff">'+LANGS.map(function(l){return '<option value="'+l[0]+'">'+l[1]+'</option>'}).join('')+'</select></div>'
- +'<div id="b5prog" style="height:10px;background:var(--ui-surface-2);border-radius:99px;overflow:hidden"><div id="b5bar" style="height:100%;width:0;background:var(--ui-accent);transition:width .3s"></div></div>'
- +'<div id="b5status" style="margin:10px 0;color:var(--ui-accent)"></div><img id="b5img" style="max-width:100%;border-radius:14px"><div id="b5out"></div>';
+ panel=document.createElement('div');panel.style.cssText='position:fixed;inset:0;z-index:10002;background:#0a1220;color:#e2e8f0;overflow-y:auto;padding:20px 16px 90px';
+ panel.innerHTML='<div style="display:flex;justify-content:space-between"><h2 style="margin:0">📸 拍照识物翻译</h2><button id="b5close" style="background:#1e293b;color:#fff;border:0;border-radius:999px;padding:8px 16px">关闭</button></div>'
+ +'<p style="color:#94a3b8">拍柜子、耳机、椅子等物体,识别出中文名并翻译。给外国人看就把目标语言切成中文。</p>'
+ +'<label style="display:block;background:#0a7cff;color:#fff;text-align:center;border-radius:999px;padding:14px;font-weight:700">📷 拍照 / 选图片<input id="b5file" type="file" accept="image/*" capture="environment" style="display:none"></label>'
+ +'<div style="margin:12px 0">翻译成:<select id="b5to" style="padding:10px;border-radius:10px;background:#111c30;color:#fff">'+LANGS.map(function(l){return '<option value="'+l[0]+'">'+l[1]+'</option>'}).join('')+'</select></div>'
+ +'<div id="b5prog" style="height:10px;background:#1e293b;border-radius:99px;overflow:hidden"><div id="b5bar" style="height:100%;width:0;background:#0a7cff;transition:width .3s"></div></div>'
+ +'<div id="b5status" style="margin:10px 0;color:#7dd3fc"></div><img id="b5img" style="max-width:100%;border-radius:14px"><div id="b5out"></div>';
  document.body.appendChild(panel);
  function $(id){return panel.querySelector('#'+id)}
  $('b5close').onclick=function(){panel.style.display='none'};
@@ -168,9 +186,9 @@ function open(){if(panel){panel.style.display='block';return}
   return p.then(function(target){
    $('b5out').innerHTML='<div style="text-align:center;padding:18px 0"><div style="font-size:40px;font-weight:800">'+esc(target)+'</div>'
    +'<div style="font-size:20px;margin-top:8px">中文:'+esc(r.zh)+(r.en?'　·　English: '+esc(r.en):'')+'</div>'
-   +(r.alt&&r.alt.length?'<div style="color:var(--ui-muted);margin-top:6px">也可能是:'+esc(r.alt.join('、'))+'</div>':'')
-   +'<div style="color:var(--ui-muted);font-size:12px;margin-top:6px">来源:'+esc(r.src)+(r.prob?' · 置信度 '+Math.round(r.prob*100)+'%':'')+'</div>'
-   +'<button id="b5speak" style="margin-top:14px;background:var(--ui-accent);color:#fff;border:0;border-radius:999px;padding:12px 28px;font-size:16px;font-weight:700">🔊 朗读</button></div>';
+   +(r.alt&&r.alt.length?'<div style="color:#94a3b8;margin-top:6px">也可能是:'+esc(r.alt.join('、'))+'</div>':'')
+   +'<div style="color:#64748b;font-size:12px;margin-top:6px">来源:'+esc(r.src)+(r.prob?' · 置信度 '+Math.round(r.prob*100)+'%':'')+'</div>'
+   +'<button id="b5speak" style="margin-top:14px;background:#0a7cff;color:#fff;border:0;border-radius:999px;padding:12px 28px;font-size:16px;font-weight:700">🔊 朗读</button></div>';
    $('b5speak').onclick=function(){speak(target,to)};
   });
  }
