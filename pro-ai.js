@@ -29,7 +29,7 @@
 
   var PRESETS = {
     free:     { label: '免费通道（Pollinations，无需 Key）', baseURL: FREE_ENDPOINT, model: FREE_MODEL },
-    gemini:   { label: 'Google Gemini（OpenAI 兼容端点）', baseURL: 'https://generativelanguage.googleapis.com/v1beta/openai', model: 'gemini-2.5-flash' },
+    gemini:   { label: 'Google Gemini（原生端点，AQ 新 Key 适用）', baseURL: 'https://generativelanguage.googleapis.com/v1beta', model: 'gemini-2.5-flash-lite' },
     openai:   { label: 'OpenAI', baseURL: 'https://api.openai.com/v1', model: 'gpt-4o-mini' },
     deepseek: { label: 'DeepSeek', baseURL: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
     qwen:     { label: '通义千问（阿里云百炼兼容模式）', baseURL: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-plus' },
@@ -105,6 +105,40 @@
    * chat(messages) -> Promise<{text, channelLabel}>
    * 无可用通道时直接抛错（引导去设置），不生成任何假结果。
    */
+
+  /* Gemini AQ 新版授权 Key：OpenAI 兼容端点 Bearer 鉴权会被拒(400 Please pass a valid API key)，
+     必须走原生 generateContent + x-goog-api-key 头。旧 AIza Key 同样适用原生端点。 */
+  function isGemini(s){return s.provider==='gemini'||/generativelanguage\.googleapis\.com/.test(s.baseURL||'');}
+  function geminiNativeChat(s,messages,temperature){
+    var parts=[];
+    messages.forEach(function(m){var c=m.content;
+      if(typeof c==='string')parts.push({text:(m.role==='system'?'[系统] ':'')+c});
+      else if(Array.isArray(c))c.forEach(function(x){
+        if(x.type==='text')parts.push({text:x.text});
+        else if(x.type==='image_url'){var u=(x.image_url&&x.image_url.url)||'';var mm=u.match(/^data:([^;]+);base64,(.*)$/);if(mm)parts.push({inline_data:{mime_type:mm[1],data:mm[2]}});}
+      });});
+    var model=String(s.model||'gemini-2.5-flash-lite').trim();
+    function call(mdl){
+      return fetch('https://generativelanguage.googleapis.com/v1beta/models/'+encodeURIComponent(mdl)+':generateContent',{
+        method:'POST',headers:{'Content-Type':'application/json','x-goog-api-key':String(s.apiKey||'').trim()},
+        body:JSON.stringify({contents:[{role:'user',parts:parts}],generationConfig:{temperature:temperature}})
+      }).then(function(resp){return resp.text().then(function(text){
+        var data=null;try{data=JSON.parse(text)}catch(e){}
+        if(!resp.ok){var msg=(data&&data.error&&data.error.message)||text.slice(0,300);var err=new Error('HTTP '+resp.status+'：'+msg);err.status=resp.status;throw err;}
+        var cand=data&&data.candidates&&data.candidates[0];
+        var out=cand&&cand.content&&cand.content.parts?cand.content.parts.map(function(x){return x.text||''}).join(''):'';
+        if(!out.trim())throw new Error('Gemini 返回了空内容。原始响应片段：'+text.slice(0,200));
+        return out.trim();
+      });});
+    }
+    return call(model).catch(function(err){
+      // 新项目 gemini-2.5-flash 可能不可用：模型类错误时自动降级 flash-lite 重试一次
+      if(model!=='gemini-2.5-flash-lite'&&(err.status===404||/not found|not available|not supported/i.test(err.message)))
+        return call('gemini-2.5-flash-lite');
+      throw err;
+    });
+  }
+
   function chat(messages, opts) {
     opts = opts || {};
     var s = loadSettings();
@@ -130,11 +164,11 @@
       return attempt(0).then(function (text) { return { text: text, channelLabel: ch.label }; });
     }
 
-    var base = s.baseURL.replace(/\/+$/, '');
-    var url = /\/chat\/completions$/.test(base) ? base : base + '/chat/completions';
-    return chatOnce(url,
-      { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + s.apiKey },
-      { messages: messages, model: s.model, temperature: temperature })
+    var byokCall = isGemini(s) ? geminiNativeChat(s, messages, temperature)
+      : chatOnce((function(){var base=s.baseURL.replace(/\/+$/,'');return /\/chat\/completions$/.test(base)?base:base+'/chat/completions';})(),
+        { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + String(s.apiKey||'').trim() },
+        { messages: messages, model: s.model, temperature: temperature });
+    return byokCall
       .then(function (text) { return { text: text, channelLabel: ch.label }; })
       .catch(function (err) {
         if (err.status === 401 || err.status === 403) {
@@ -258,9 +292,10 @@
     ta.remove();
   }
 
-/* ---------------- 样式（作用域 pai-，跟随全站主题 token） ---------------- */
+/* ---------------- 样式（作用域 pai-，跟随系统深/浅色） ---------------- */
 var CSS = [
-'.pai{--pai-bg:transparent;--pai-card:var(--ui-card);--pai-text:var(--ui-text);--pai-muted:var(--ui-muted);--pai-border:var(--ui-border);--pai-accent:var(--ui-accent);--pai-accent-text:var(--ui-on-accent);--pai-soft:var(--ui-soft);--pai-warn:var(--ui-warn);--pai-warn-bg:var(--ui-warn-bg);--pai-err:var(--ui-err);--pai-err-bg:var(--ui-err-bg);--pai-ok:var(--ui-ok);font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;color:var(--pai-text);max-width:920px;margin:0 auto;padding:12px;box-sizing:border-box}',
+'.pai{--pai-bg:transparent;--pai-card:#fff;--pai-text:#17202b;--pai-muted:#64748b;--pai-border:#dbe3ec;--pai-accent:#2563eb;--pai-accent-text:#fff;--pai-soft:#eef4ff;--pai-warn:#b45309;--pai-warn-bg:#fff7e6;--pai-err:#b91c1c;--pai-err-bg:#fef2f2;--pai-ok:#15803d;font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;color:var(--pai-text);max-width:920px;margin:0 auto;padding:12px;box-sizing:border-box}',
+'@media (prefers-color-scheme:dark){.pai{--pai-card:#151c26;--pai-text:#e6edf5;--pai-muted:#94a7bb;--pai-border:#2b3a4d;--pai-accent:#3b82f6;--pai-soft:#1b2a42;--pai-warn:#fbbf24;--pai-warn-bg:#2b2110;--pai-err:#f87171;--pai-err-bg:#2c1518;--pai-ok:#4ade80}}',
 '.pai *{box-sizing:border-box}',
 '.pai-head{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;margin-bottom:10px}',
 '.pai-title{font-size:19px;font-weight:700;margin:0}',
@@ -1247,7 +1282,7 @@ function (e) { box.fail(e, runBtn, goSettings);});
     providerWrap.appendChild(providerLabel);
     var providerSel = document.createElement('select');
     providerSel.id = 'paiProviderSel'; providerSel.className = 'pai-provider-sel';
-    providerSel.style.cssText = 'display:block;visibility:visible;opacity:1;width:100%;min-height:44px;color:var(--ui-text);background-color:var(--ui-surface);-webkit-appearance:menulist;appearance:auto';
+    providerSel.style.cssText = 'display:block;visibility:visible;opacity:1;width:100%;min-height:44px;color:#17202b;background-color:#fff;-webkit-appearance:menulist;appearance:auto';
     Object.keys(PRESETS).forEach(function (k) {
       var o = el('option', null, PRESETS[k].label); o.value = k; providerSel.appendChild(o);
     });
@@ -1280,7 +1315,7 @@ function (e) { box.fail(e, runBtn, goSettings);});
     byokWrap.appendChild(modeLabel);
     var modeSel = document.createElement('select');
     modeSel.id = 'paiKeyModeSel'; modeSel.className = 'pai-key-mode-sel';
-    modeSel.style.cssText = 'display:block;visibility:visible;opacity:1;width:100%;min-height:48px;color:var(--ui-text);background-color:var(--ui-surface);-webkit-appearance:menulist;appearance:auto;font-size:16px';
+    modeSel.style.cssText = 'display:block;visibility:visible;opacity:1;width:100%;min-height:48px;color:#17202b;background-color:#fff;-webkit-appearance:menulist;appearance:auto;font-size:16px';
     [['session','▼ 仅当前会话（推荐，关闭浏览器后失效）'],['memory','▼ 仅内存（刷新页面即失效）'],['encrypted','▼ 口令加密长期保存（每次打开需解锁）']].forEach(function (o) {
       var opt = el('option', null, o[1]); opt.value = o[0]; modeSel.appendChild(opt);
     });
@@ -1304,8 +1339,8 @@ function (e) { box.fail(e, runBtn, goSettings);});
     function showUnlockMsg(text, ok) {
       unlockMsg.textContent = text;
       unlockMsg.style.display = 'block';
-      unlockMsg.style.background = ok ? 'var(--ui-ok-bg)' : 'var(--ui-err-bg)';
-      unlockMsg.style.color = ok ? 'var(--ui-ok)' : 'var(--ui-err)';
+      unlockMsg.style.background = ok ? '#e8f7ee' : '#fef2f2';
+      unlockMsg.style.color = ok ? '#15803d' : '#b91c1c';
       unlockMsg.scrollIntoView({ block: 'center' });
     }
     function passValue() { return (passInput.value || '').trim(); }
@@ -1546,12 +1581,12 @@ function (e) { box.fail(e, runBtn, goSettings);});
           if (panel) { panel.style.display = 'block'; return; }
           panel = document.createElement('div');
           panel.id = 'proAiPanel';
-          panel.style.cssText = 'position:fixed;inset:0;z-index:10002;background:var(--ui-bg);color:var(--ui-text);overflow-y:auto;padding:20px 16px 90px';
+          panel.style.cssText = 'position:fixed;inset:0;z-index:10002;background:#f4f8fb;color:#14304a;overflow-y:auto;padding:20px 16px 90px';
           var bar = document.createElement('div');
           bar.style.cssText = 'display:flex;justify-content:flex-end;margin-bottom:8px';
           var close = document.createElement('button');
           close.type = 'button'; close.textContent = '关闭';
-          close.style.cssText = 'background:var(--ui-surface-2);color:var(--ui-text);border:0;border-radius:999px;padding:8px 16px';
+          close.style.cssText = 'background:#1e293b;color:#fff;border:0;border-radius:999px;padding:8px 16px';
           close.addEventListener('click', function () { panel.style.display = 'none'; });
           bar.appendChild(close); panel.appendChild(bar);
           var host = document.createElement('div'); panel.appendChild(host);
